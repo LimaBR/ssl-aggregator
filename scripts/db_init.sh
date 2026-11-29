@@ -25,5 +25,7 @@ sudo -u postgres env PGPASSWORD="$WRITER_PW" GRAFANA_PASSWORD="$GRAFANA_PW" \
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d robot_data < "$ROOT/sql/01_robot.sql"
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d robot_data < "$ROOT/sql/02_vision.sql"
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d robot_data < "$ROOT/sql/04_drone.sql"
+# Vision source columns (dji-relay spec 9.3); safe on a fresh or an existing database.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d robot_data < "$ROOT/sql/05_vision_source.sql"
 
 echo "Done: database robot_data, schemas robot/vision/drone, roles robot_writer + grafana_ro."

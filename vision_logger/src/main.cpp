@@ -19,10 +19,16 @@
 
 namespace {
 
+// Same for every row of one run: the logger's start time and the source of the
+// detections (dji-relay spec 9.3). Set once in main() before the writers start.
+std::string g_session_sql = "NULL";
+std::string g_source_sql = "NULL";
+
 // ---- Row types ------------------------------------------------------------
 struct RobotDet {
     common::RxTime rx;
     double t_capture = 0, t_sent = 0;
+    std::optional<double> t_capture_camera;   // raw, unit of the capture module
     int64_t frame_number = 0;
     int camera_id = 0;
     int team = 0;                       // 0 = blue, 1 = yellow
@@ -34,6 +40,7 @@ struct RobotDet {
 struct BallDet {
     common::RxTime rx;
     double t_capture = 0, t_sent = 0;
+    std::optional<double> t_capture_camera;
     int64_t frame_number = 0;
     int camera_id = 0;
     float x = 0, y = 0, confidence = 0;
@@ -41,10 +48,11 @@ struct BallDet {
 
 const char* kRobotCols =
     "rx_wall, rx_monotonic, t_capture, t_sent, frame_number, camera_id, "
-    "team, robot_id, x, y, orientation, confidence";
+    "team, robot_id, x, y, orientation, confidence, "
+    "t_capture_camera, capture_session, source";
 const char* kBallCols =
     "rx_wall, rx_monotonic, t_capture, t_sent, frame_number, camera_id, "
-    "x, y, confidence";
+    "x, y, confidence, t_capture_camera, capture_session, source";
 
 std::string format_robot(const RobotDet& r) {
     std::string s = "(";
@@ -59,7 +67,10 @@ std::string format_robot(const RobotDet& r) {
     s += common::sql_float(r.x);                           s += ',';
     s += common::sql_float(r.y);                           s += ',';
     s += common::sql_float(r.orientation);                 s += ',';
-    s += common::sql_float(r.confidence);                  s += ')';
+    s += common::sql_float(r.confidence);                  s += ',';
+    s += common::sql_float(r.t_capture_camera);            s += ',';
+    s += g_session_sql;                                    s += ',';
+    s += g_source_sql;                                     s += ')';
     return s;
 }
 
@@ -73,7 +84,10 @@ std::string format_ball(const BallDet& b) {
     s += common::sql_int(b.camera_id);                     s += ',';
     s += common::sql_float(b.x);                           s += ',';
     s += common::sql_float(b.y);                           s += ',';
-    s += common::sql_float(b.confidence);                  s += ')';
+    s += common::sql_float(b.confidence);                  s += ',';
+    s += common::sql_float(b.t_capture_camera);            s += ',';
+    s += g_session_sql;                                    s += ',';
+    s += g_source_sql;                                     s += ')';
     return s;
 }
 
@@ -96,6 +110,10 @@ int main() {
     const int batch = common::env_int("DB_BATCH_SIZE", 100);
     const int latency_ms = common::env_int("DB_MAX_LATENCY_MS", 200);
     const auto latency = std::chrono::milliseconds(latency_ms);
+    // 'live', or 'replay:<file>' when a recording is replayed through SSL-Vision.
+    const std::string source = common::env_str("VISION_SOURCE", "live");
+    g_session_sql = common::sql_timestamp(common::now_rx().wall);
+    g_source_sql = common::sql_text(source);
 
     common::BlockingQueue<RobotDet> robot_q;
     common::BlockingQueue<BallDet> ball_q;
@@ -109,8 +127,9 @@ int main() {
     std::jthread ball_worker([&] { ball_writer.run(ball_q, stop); });
 
     std::println(
-        "vision_logger: listening on {}:{} -> vision.{{robot,ball}}_detection",
-        group, port);
+        "vision_logger: listening on {}:{} -> vision.{{robot,ball}}_detection "
+        "(capture_session={}, source={})",
+        group, port, g_session_sql, source);
 
     auto handle_robots = [&](const common::RxTime& rx, const SSL_DetectionFrame& d,
                              const auto& robots, int team, uint64_t& counter) {
@@ -121,6 +140,7 @@ int main() {
             r.t_sent = d.t_sent();
             r.frame_number = d.frame_number();
             r.camera_id = d.camera_id();
+            if (d.has_t_capture_camera()) r.t_capture_camera = d.t_capture_camera();
             r.team = team;
             if (rb.has_robot_id()) r.robot_id = rb.robot_id();
             r.x = rb.x();
@@ -161,6 +181,7 @@ int main() {
                 b.t_sent = d.t_sent();
                 b.frame_number = d.frame_number();
                 b.camera_id = d.camera_id();
+                if (d.has_t_capture_camera()) b.t_capture_camera = d.t_capture_camera();
                 b.x = bl.x();
                 b.y = bl.y();
                 b.confidence = bl.confidence();

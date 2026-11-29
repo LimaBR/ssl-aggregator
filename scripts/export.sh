@@ -24,6 +24,11 @@ psql "$CONN" -c "\copy (SELECT * FROM robot.telemetry        ORDER BY id)       
 psql "$CONN" -c "\copy (SELECT * FROM vision.robot_detection ORDER BY t_capture) TO '$OUTDIR/vision_robot_detection.csv' WITH CSV HEADER"
 psql "$CONN" -c "\copy (SELECT * FROM vision.ball_detection  ORDER BY t_capture) TO '$OUTDIR/vision_ball_detection.csv'  WITH CSV HEADER"
 
+# Drone tables (dji-relay drone_logger, sql/04_drone.sql), in insertion order.
+for t in live_frame phone_frame telemetry event clock_beacon config_check; do
+    psql "$CONN" -c "\copy (SELECT * FROM drone.$t ORDER BY id) TO '$OUTDIR/drone_$t.csv' WITH CSV HEADER"
+done
+
 # Row-count manifest so you can sanity-check after transfer.
 wc -l "$OUTDIR"/*.csv > "$OUTDIR/MANIFEST.txt"
 
