@@ -66,6 +66,37 @@ Typical first build:
 telemetry, per-wheel `slip_vel_{left,right}`, and `valid_{left,right}` coverage
 masks. Everything in Stage 5 reads only this file.
 
+The vision loaders (`common.load_ball`, `common.load_detection`) take
+`camera_id` (default: every camera) and `source` (default `'live'`, which also
+matches rows written before the `source` column existed; `None` = every source;
+or an exact value such as `'replay:<file>'`).
+
+### Drone camera: capture time of each frame
+
+When SSL-Vision reads the drone through v4l2loopback (dji-relay), its `t_capture`
+is the PC time at which it picked the frame up, so it carries the Wi-Fi and
+decoding jitter (about 10 ms sd). `drone_timecorr.py` replaces it with an
+estimated capture time (dji-relay spec 10.2); the logic is in `drone_time.py`:
+
+1. **Phone clock → PC clock**, per phone session: a robust line through the lower
+   envelope of `rx_kernel_ns − t_ph_ns` from `drone.clock_beacon`.
+2. **Estimated capture time** = the phone's callback time `t_rx_ns`
+   (`drone.phone_frame`) mapped through step 1. Its constant offset to the real
+   capture time remains and is absorbed by Stage 1.
+3. **Match** each SSL-Vision frame to its injected live frame (`drone.live_frame`)
+   by `t_capture_camera` (the injection pipeline's buffer timestamp, with a constant
+   offset to `inject_wall` per pipeline); by time only for rows without it.
+
+```bash
+.venv/bin/python analysis/drone_timecorr.py --list                 # vision sessions (UTC)
+.venv/bin/python analysis/drone_timecorr.py --session 17:10 --camera 0
+```
+
+It prints the clock fit (E7) and matching (E10) diagnostics and writes
+`derived/drone_frames_<session>.parquet` (`frame_number`, `t_capture`,
+`t_capture_est`, match details, live-frame identity) and a figure in `figures/`.
+`--camera` defaults to `ANALYSIS_DRONE_CAMERA_ID` (else 0).
+
 ---
 
 ## Stage 5 — the model layer

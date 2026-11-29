@@ -95,21 +95,45 @@ def load_robot(engine, session, cols="packet_id, led_state, rx_wall"):
     )
 
 
-def load_ball(engine, t0, t1):
+def _vision_filter(camera_id, source):
+    """WHERE clause and params for the vision loaders.
+
+    camera_id: None = every camera (e.g. ceiling and drone mixed), or one camera_id.
+    source: 'live' (default) = live rows, including those written before the
+    source column existed (NULL); None = every source; else one exact value,
+    e.g. 'replay:<file>' (dji-relay spec 9.3).
+    """
+    where, params = [], {}
+    if camera_id is not None:
+        where.append("camera_id = :cam")
+        params["cam"] = int(camera_id)
+    if source == "live":
+        where.append("(source IS NULL OR source = 'live')")
+    elif source is not None:
+        where.append("source = :src")
+        params["src"] = source
+    return "".join(f" AND {w}" for w in where), params
+
+
+def load_ball(engine, t0, t1, camera_id=None, source="live"):
+    extra, params = _vision_filter(camera_id, source)
     return pd.read_sql(
-        text("SELECT t_capture, rx_wall FROM vision.ball_detection "
-             "WHERE rx_wall BETWEEN :t0 AND :t1 ORDER BY t_capture"),
-        engine, params={"t0": t0, "t1": t1},
+        text("SELECT t_capture, rx_wall, camera_id, frame_number, t_capture_camera "
+             "FROM vision.ball_detection "
+             f"WHERE rx_wall BETWEEN :t0 AND :t1{extra} ORDER BY t_capture"),
+        engine, params={"t0": t0, "t1": t1, **params},
     )
 
 
-def load_detection(engine, t0, t1):
+def load_detection(engine, t0, t1, camera_id=None, source="live"):
     """Robot pose from SSL-Vision (one row per frame; x,y in mm, orientation rad)."""
+    extra, params = _vision_filter(camera_id, source)
     return pd.read_sql(
-        text("SELECT t_capture, x, y, orientation, confidence "
+        text("SELECT t_capture, x, y, orientation, confidence, "
+             "camera_id, frame_number, t_capture_camera "
              "FROM vision.robot_detection "
-             "WHERE rx_wall BETWEEN :t0 AND :t1 ORDER BY t_capture"),
-        engine, params={"t0": t0, "t1": t1},
+             f"WHERE rx_wall BETWEEN :t0 AND :t1{extra} ORDER BY t_capture"),
+        engine, params={"t0": t0, "t1": t1, **params},
     )
 
 
