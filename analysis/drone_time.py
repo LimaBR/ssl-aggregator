@@ -24,6 +24,11 @@ import pandas as pd
 from sqlalchemy import text
 
 ENVELOPE_WIN_S = 10.0    # window of the lower envelope of the beacon delay
+# The PC's CLOCK_REALTIME is not always linear against the phone's clock: while NTP is
+# still converging (the first ~30-60 min after the PC boots), it bends by tens of ms
+# (NFR5, F6: +-25 ms over 30 min). The line is refined by a local fit over windows of
+# LOCAL_FIT_S around each envelope point (F6: p95 0.7 ms on that session, 0.6 ms on E7).
+LOCAL_FIT_S = 60.0
 TIME_MATCH_MAX_S = 0.1   # longest accepted t_capture - inject_wall for a time match
 TCAM_MATCH_TOL_S = 0.005 # largest accepted |inject_wall - (t_capture_camera + offset)|
 EPOCH_JUMP_S = 0.5       # jump of t_capture - t_capture_camera = injection pipeline rebuilt
@@ -139,19 +144,61 @@ def fit_phone_clock(beacons: pd.DataFrame, win_s: float = ENVELOPE_WIN_S) -> dic
         keep = np.abs(r) < max(3 * mad, 0.3)
     b, a = np.polyfit(tw[keep], dw[keep], 1)
     r = dw - (a + b * tw)
+    # Local refinement of the line (see LOCAL_FIT_S): the correction at each envelope
+    # point, and its leave-one-out residuals as the quality figure.
+    corr, ok = _local_fit(tw, r, LOCAL_FIT_S / 2)
+    loo, _ = _local_fit(tw, r, LOCAL_FIT_S / 2, leave_one_out=True)
+    loo_r = (r - loo)[ok & np.isfinite(loo)]
     out.update(
         a_ns=d0 + a * 1e6, drift_ppm=b * 1e3,
         env_t=tw, env_d=dw, env_resid=r, env_keep=keep,
         resid_max_ms=float(np.abs(r[keep]).max()), resid_sd_ms=float(r[keep].std()),
-        above_env_ms=d - (a + b * t),
+        corr_t=tw, corr_ms=corr,
+        local_p95_ms=float(np.percentile(np.abs(loo_r), 95)) if loo_r.size else float("nan"),
+        local_max_ms=float(np.abs(loo_r).max()) if loo_r.size else float("nan"),
+        above_env_ms=d - (a + b * t) - np.interp(t, tw, corr),
     )
     return out
 
 
+def _local_fit(t: np.ndarray, r: np.ndarray, half_s: float, leave_one_out: bool = False):
+    """Robust local line through (t, r) within +-half_s of each point, evaluated there.
+
+    Envelope points well above their neighbours are windows where every beacon was
+    delayed: they are left out of the fits (one-sided, as in fit_phone_clock). Returns
+    the fitted values and a mask of the points that were not left out."""
+    fitted = np.full(len(t), np.nan)
+    kept = np.ones(len(t), bool)
+    for i in range(len(t)):
+        m = np.abs(t - t[i]) <= half_s
+        if leave_one_out:
+            m[i] = False
+        tt, rr = t[m], r[m]
+        if len(tt) < 3:
+            continue
+        for _ in range(3):
+            bb, aa = np.polyfit(tt, rr, 1)
+            res = rr - (aa + bb * tt)
+            mad = 1.4826 * np.median(np.abs(res - np.median(res)))
+            good = res < max(3 * mad, 0.3)
+            if good.all() or good.sum() < 3:
+                break
+            tt, rr = tt[good], rr[good]
+        fitted[i] = aa + bb * t[i]
+    if not leave_one_out:
+        kept = (r - fitted) < 0.3 + 3 * np.nanmedian(np.abs(r - fitted)) * 1.4826
+        fitted = np.where(np.isfinite(fitted), fitted, np.interp(t, t[np.isfinite(fitted)], fitted[np.isfinite(fitted)]))
+    return fitted, kept
+
+
 def phone_to_pc(fit: dict, t_ph_ns) -> np.ndarray:
-    """Phone elapsedRealtime (ns) -> PC epoch time (s), minimal one-way delay included."""
+    """Phone elapsedRealtime (ns) -> PC epoch time (s), minimal one-way delay included.
+
+    The line plus the local correction (LOCAL_FIT_S), interpolated between envelope
+    points (held constant before the first and after the last)."""
     t = np.asarray(t_ph_ns, dtype=np.int64) - fit["t0_ph_ns"]
-    return (fit["t0_ph_ns"] + fit["a_ns"]) / 1e9 + t / 1e9 * (1 + fit["drift_ppm"] * 1e-6)
+    line = (fit["t0_ph_ns"] + fit["a_ns"]) / 1e9 + t / 1e9 * (1 + fit["drift_ppm"] * 1e-6)
+    return line + np.interp(t / 1e9, fit["corr_t"], fit["corr_ms"]) / 1e3
 
 
 # --------------------------------------------------------------------------- #

@@ -79,7 +79,9 @@ decoding jitter (about 10 ms sd). `drone_timecorr.py` replaces it with an
 estimated capture time (dji-relay spec 10.2); the logic is in `drone_time.py`:
 
 1. **Phone clock → PC clock**, per phone session: a robust line through the lower
-   envelope of `rx_kernel_ns − t_ph_ns` from `drone.clock_beacon`.
+   envelope of `rx_kernel_ns − t_ph_ns` from `drone.clock_beacon`, refined by a local
+   line over 60 s around each envelope point (the PC's clock bends while NTP converges;
+   captures are made with NTP off, dji-relay spec 11.4).
 2. **Estimated capture time** = the phone's callback time `t_rx_ns`
    (`drone.phone_frame`) mapped through step 1. Its constant offset to the real
    capture time remains and is absorbed by Stage 1.

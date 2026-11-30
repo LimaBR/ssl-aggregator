@@ -36,8 +36,9 @@ def report(frames, fits) -> None:
     print("\n=== phone clock -> PC clock (beacon lower envelope, E7) ===")
     for ps, f in fits.items():
         print(f"  {ps}: {f['n']} beacons over {f['duration_s']/60:.1f} min, {f['missing']} missing; "
-              f"drift {f['drift_ppm']:+.3f} ppm; envelope residual max {f['resid_max_ms']:.2f} ms "
-              f"(sd {f['resid_sd_ms']:.2f})")
+              f"drift {f['drift_ppm']:+.3f} ppm; envelope residual from the line max {f['resid_max_ms']:.2f} ms "
+              f"(sd {f['resid_sd_ms']:.2f}); after the {D.LOCAL_FIT_S:.0f} s local fit p95 {f['local_p95_ms']:.2f}, "
+              f"max {f['local_max_ms']:.2f} ms (leave-one-out)")
 
     n = len(frames)
     by = frames["match"].value_counts(dropna=False)
@@ -68,11 +69,12 @@ def make_plot(frames, fits, title, out) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
     ax = axes[0]
     for ps, f in fits.items():
-        ax.plot(f["env_t"] / 60, f["env_resid"], ".-", ms=3, lw=0.6, label=ps)
+        ax.plot(f["env_t"] / 60, f["env_resid"], ".", ms=3, label=ps)
+        ax.plot(f["corr_t"] / 60, f["corr_ms"], "-", lw=0.8)
     ax.axhline(2, color="r", lw=0.8, ls="--")
     ax.axhline(-2, color="r", lw=0.8, ls="--")
     ax.set(xlabel="min since first beacon", ylabel="ms",
-           title="Clock: envelope residual after the line (E7)")
+           title="Clock: envelope − line (dots) and local fit (line)")
     ax.legend(fontsize=7)
     lag = frames["lag_ms"].dropna()
     axes[1].hist(lag, bins=np.arange(0, min(lag.max(), 60) + 1, 0.5))

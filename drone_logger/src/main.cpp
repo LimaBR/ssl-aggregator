@@ -25,13 +25,15 @@
 #include <thread>
 #include <vector>
 
-#include "common/batch_writer.hpp"
+#include <algorithm>
 #include "common/blocking_queue.hpp"
 #include "common/config.hpp"
 #include "common/signal.hpp"
 #include "common/timestamp.hpp"
 #include "common/udp_unicast_receiver.hpp"
 #include "config_check.hpp"
+#include "db_writer.hpp"
+#include "pc_clock.hpp"
 #include "csv_writer.hpp"
 #include "db_rows.hpp"
 #include "frame_assembler.hpp"
@@ -49,19 +51,31 @@ std::string session_folder_name(std::chrono::system_clock::time_point tp) {
     return std::format("{:%Y%m%dT%H%M%SZ}", std::chrono::floor<std::chrono::seconds>(tp));
 }
 
-// One drone.* table: its queue, BatchWriter and worker thread.
+// Database settings shared by the drone.* tables.
+struct DbConfig {
+    std::string conninfo;
+    std::string session_sql;
+    int batch = 50;
+    int latency_ms = 200;
+    std::size_t max_pending = 100000;  // rows kept in memory per table while the database is down
+    std::filesystem::path spill_dir;   // beyond that, or at exit, rows go to <spill_dir>/<table>.sql
+};
+
+// One drone.* table: its queue, writer (tolerates a database outage, NFR4) and worker thread.
 template <typename Row>
 struct Table {
     common::BlockingQueue<Row> queue;
-    common::BatchWriter<Row> writer;
+    drone::DbWriter<Row> writer;
     std::jthread worker;
 
-    Table(const std::string& conninfo, const char* name, const char* columns, const std::string& session_sql,
-          int batch, int latency_ms, std::atomic<bool>& stop)
-        : writer(conninfo, name, columns,
-                 [session_sql](const Row& r) { return drone::format_row(r, session_sql); },
-                 static_cast<std::size_t>(batch), std::chrono::milliseconds(latency_ms)),
+    Table(const DbConfig& c, const char* name, const char* columns, std::atomic<bool>& stop)
+        : writer(c.conninfo, name, columns,
+                 [s = c.session_sql](const Row& r) { return drone::format_row(r, s); },
+                 static_cast<std::size_t>(c.batch), std::chrono::milliseconds(c.latency_ms), c.max_pending,
+                 c.spill_dir),
           worker([this, &stop] { writer.run(queue, stop); }) {}
+
+    std::size_t backlog() const { return queue.size() + writer.pending(); }
 };
 
 struct Tables {
@@ -72,17 +86,27 @@ struct Tables {
     Table<drone::BeaconRow> clock_beacon;
     Table<drone::ConfigCheckRow> config_check;
 
-    Tables(const std::string& c, const std::string& s, int b, int l, std::atomic<bool>& stop)
-        : live_frame(c, "drone.live_frame", drone::kLiveFrameColumns, s, b, l, stop),
-          phone_frame(c, "drone.phone_frame", drone::kPhoneFrameColumns, s, b, l, stop),
-          telemetry(c, "drone.telemetry", drone::kTelemetryColumns, s, b, l, stop),
-          event(c, "drone.event", drone::kEventColumns, s, b, l, stop),
-          clock_beacon(c, "drone.clock_beacon", drone::kBeaconColumns, s, b, l, stop),
-          config_check(c, "drone.config_check", drone::kConfigCheckColumns, s, b, l, stop) {}
+    Tables(const DbConfig& c, std::atomic<bool>& stop)
+        : live_frame(c, "drone.live_frame", drone::kLiveFrameColumns, stop),
+          phone_frame(c, "drone.phone_frame", drone::kPhoneFrameColumns, stop),
+          telemetry(c, "drone.telemetry", drone::kTelemetryColumns, stop),
+          event(c, "drone.event", drone::kEventColumns, stop),
+          clock_beacon(c, "drone.clock_beacon", drone::kBeaconColumns, stop),
+          config_check(c, "drone.config_check", drone::kConfigCheckColumns, stop) {}
 
+    // Rows not yet in the database (queued + kept during an outage).
     std::size_t backlog() const {
-        return live_frame.queue.size() + phone_frame.queue.size() + telemetry.queue.size() +
-               event.queue.size() + clock_beacon.queue.size() + config_check.queue.size();
+        return live_frame.backlog() + phone_frame.backlog() + telemetry.backlog() + event.backlog() +
+               clock_beacon.backlog() + config_check.backlog();
+    }
+    std::size_t spilled() const {
+        return live_frame.writer.spilled() + phone_frame.writer.spilled() + telemetry.writer.spilled() +
+               event.writer.spilled() + clock_beacon.writer.spilled() + config_check.writer.spilled();
+    }
+    // Longest current outage among the tables (s), 0 when the database is fine.
+    double down_s() const {
+        return std::max({live_frame.writer.down_s(), phone_frame.writer.down_s(), telemetry.writer.down_s(),
+                         event.writer.down_s(), clock_beacon.writer.down_s(), config_check.writer.down_s()});
     }
 };
 
@@ -122,6 +146,8 @@ int main(int argc, char** argv) {
     checker.expect("h", common::env_str("DRONE_EXPECT_HEIGHT", ""));
     checker.expect("fps", common::env_str("DRONE_EXPECT_FPS", ""));
     checker.expect("mime", common::env_str("DRONE_EXPECT_MIME", ""));
+    // PC clock: NTP must be off during a capture (pc_clock.hpp). Empty = not checked.
+    checker.expect("pc_ntp", common::env_str("DRONE_EXPECT_PC_NTP", "no"));
     // Camera settings from the app's camera_config_* / camera_mode_changed events (spec 8.5).
     for (const auto& [field, key] : {std::pair{"preset", "DRONE_EXPECT_PRESET"}, {"band", "DRONE_EXPECT_BAND"},
                                      {"camera_mode", "DRONE_EXPECT_CAMERA_MODE"},
@@ -151,7 +177,12 @@ int main(int argc, char** argv) {
     int rc = 0;
     try {
         std::unique_ptr<Tables> db;
-        if (use_db) db = std::make_unique<Tables>(conninfo, session_sql, batch, latency_ms, db_stop);
+        if (use_db)
+            db = std::make_unique<Tables>(
+                DbConfig{conninfo, session_sql, batch, latency_ms,
+                         static_cast<std::size_t>(common::env_int("DRONE_DB_MAX_PENDING", 100000)),
+                         dir / "db_spill"},
+                db_stop);
 
         std::unique_ptr<drone::CsvWriter> frames_csv, inject_csv, packets_csv;
         if (csv) {
@@ -236,6 +267,8 @@ int main(int argc, char** argv) {
         // Clock: d = kernel receive time - t_ph_ns; minimum per 10 s window (spec 7.8).
         std::optional<long long> d_min_window, d_min_first, d_min_last;
         auto window_start = clock::now();
+        auto last_ntp_check = clock::now();
+        bool ntp_checked = false;
 
         pollfd fds[2] = {{vsock.fd(), POLLIN, 0}, {msock.fd(), POLLIN, 0}};
 
@@ -365,6 +398,19 @@ int main(int argc, char** argv) {
             if (inject) inject->poll_bus();
 
             const auto now = clock::now();
+            if (now - last_ntp_check >= std::chrono::seconds(60) || !ntp_checked) {
+                ntp_checked = true;
+                last_ntp_check = now;
+                if (auto st = drone::pc_ntp_state()) {
+                    if (auto row = checker.report("pc_ntp", *st, rx.wall, rx.monotonic)) {
+                        if (!row->ok)
+                            std::println(stderr, "drone_logger: the PC clock is synchronised by NTP: its time bends while "
+                                                 "NTP adjusts it. Turn it off for the capture with "
+                                                 "`sudo timedatectl set-ntp false` (and on again after).");
+                        if (db) db->config_check.queue.push(*row);
+                    }
+                }
+            }
             if (now - window_start >= std::chrono::seconds(10)) {
                 if (d_min_window) {
                     if (!d_min_first) d_min_first = d_min_window;
@@ -388,7 +434,7 @@ int main(int argc, char** argv) {
                              "[drone] pkt/s={:.0f} Mb/s={:.2f} frames/s={:.1f} decoded/s={:.1f} injected/s={:.1f} "
                              "lost_pkts={} incomplete={} inject_dropped={} ssrc={:08x} segment={} stream={} | "
                              "msg/s={:.0f} beacons/s={:.1f} beacon_gaps={} telem/s={:.0f} events={} phone_frames={} "
-                             "bad_msgs={} clock_dmin_drift={} mismatches={} cam_cfg_age={} | db_backlog={}{}",
+                             "bad_msgs={} clock_dmin_drift={} mismatches={} cam_cfg_age={} | db_backlog={}{}{}",
                              (pk - last_packets) / dt, (bytes - last_bytes) * 8 / dt / 1e6, (fr - last_frames) / dt,
                              (dec - last_decoded) / dt, (inj - last_injected) / dt, assembler.lost_packets(),
                              assembler.incomplete_frames(), inject ? inject->dropped() : 0, assembler.ssrc(),
@@ -396,7 +442,11 @@ int main(int argc, char** argv) {
                              (n_beacons - last_beacons) / dt, beacon_gaps, (n_telemetry - last_telemetry) / dt,
                              n_events, n_phone_frames, n_bad, clock_drift, checker.mismatches(),
                              checker.camera_age(now),
-                             db ? db->backlog() : 0, not_rtp ? std::format(" not_rtp={}", not_rtp) : std::string{});
+                             db ? db->backlog() : 0,
+                             db && (db->down_s() > 0 || db->spilled() > 0)
+                                 ? std::format(" db_down={:.0f}s spilled={}", db->down_s(), db->spilled())
+                                 : std::string{},
+                             not_rtp ? std::format(" not_rtp={}", not_rtp) : std::string{});
                 last_report = now;
                 last_packets = pk;
                 last_frames = fr;
