@@ -30,7 +30,7 @@ std::optional<std::string> setting_text(const json& v) {
 
 // Fields of the app's `config` object checked by drone_logger (docs/protocol.md).
 constexpr const char* kCameraFields[] = {"band",          "camera_mode", "resolution", "frame_rate", "file_format",
-                                         "exposure_mode", "wb_mode",     "color",      "subtitles"};
+                                         "exposure_mode", "wb_mode",     "color",      "focus_mode", "subtitles"};
 
 std::vector<std::pair<std::string, std::string>> camera_settings(const std::string& event, const json& j) {
     std::vector<std::pair<std::string, std::string>> out;

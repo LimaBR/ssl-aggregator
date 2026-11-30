@@ -130,6 +130,7 @@ int main(int argc, char** argv) {
                                      {"file_format", "DRONE_EXPECT_FILE_FORMAT"},
                                      {"exposure_mode", "DRONE_EXPECT_EXPOSURE_MODE"},
                                      {"wb_mode", "DRONE_EXPECT_WB_MODE"}, {"color", "DRONE_EXPECT_COLOR"},
+                                     {"focus_mode", "DRONE_EXPECT_FOCUS_MODE"},
                                      {"subtitles", "DRONE_EXPECT_SUBTITLES"}})
         checker.expect(field, common::env_str(key, ""), /*camera=*/true);
 

@@ -16,7 +16,7 @@ namespace drone {
 // Configuration check (dji-relay spec 8.5) against the expected profile in .env:
 // - the live format (w, h, fps, mime) from the phone's `frame` messages;
 // - the camera settings (preset, band, camera_mode, resolution, frame_rate,
-//   file_format, exposure_mode, wb_mode, color, subtitles) from the app's
+//   file_format, exposure_mode, wb_mode, color, focus_mode, subtitles) from the app's
 //   camera_config_applied / camera_config_snapshot / camera_mode_changed events.
 //
 // Each DRONE_EXPECT_* key holds one accepted value or a comma-separated list
