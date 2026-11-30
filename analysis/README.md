@@ -97,6 +97,39 @@ It prints the clock fit (E7) and matching (E10) diagnostics and writes
 `t_capture_est`, match details, live-frame identity) and a figure in `figures/`.
 `--camera` defaults to `ANALYSIS_DRONE_CAMERA_ID` (else 0).
 
+### Drone 4K files: PC time of each recorded frame
+
+The drone's 4K recording (microSD, copied to the PC through DJI Fly and adb) carries
+only file time. `drone_filetime.py` maps it to the PC clock (dji-relay spec 10.3); the
+logic is in `drone_time.py`:
+
+1. **Recordings and files:** the `record_started` … `record_stopped` events of a drone
+   `capture_session`, one `media_file` event per file (the aircraft splits a recording
+   every ~3.76 GB, with no frame lost between files). Files are found in `--dir` by
+   their size (`FileSize` is a signed 32-bit integer: taken mod 2³²). Every file of a
+   recording is needed.
+2. **Map:** `t_pc = t_start + s · F`, `F` = file time since the start of the
+   recording; `t_start = record_started + V17` (122 ms) and `s` = 1 − 2717 ppm, both
+   measured in E3 with a blinking LED. The file timeline runs slow, so the container
+   frame rate cannot be used as real time. The `media_file` events are a check: each
+   should arrive 0–300 ms after the map's end of its file (3–131 ms in E3); a rate
+   fitted to them is biased, because the delay shrinks for later files.
+3. **LED check** (`--led-crop x,y,w,h`, in 4K pixels around a light that changes): the
+   same light in `drone_logger`'s live MKV (`drone_sessions/<UTC start>/`) gives the
+   map's error per 10 s window, and refines `t_start` and `s` when it covers at least
+   a minute. Decoding 4K takes about 4 min per 197 s file (CPU); the signals are cached in
+   `derived/led_cache/`.
+
+```bash
+.venv/bin/python analysis/drone_filetime.py --list                  # drone sessions (UTC)
+.venv/bin/python analysis/drone_filetime.py --session 20:27 --dir ~/dji-relay-sessions/e3_flight \
+    --led-crop 2040,300,660,660
+```
+
+It writes `derived/drone_file_frames_<session>.parquet` (`recording`, `file`,
+`frame`, `t_file`, `F`, `t_pc`, and `t_pc_led` when refined by the LED) and a figure
+in `figures/`.
+
 ---
 
 ## Stage 5 — the model layer

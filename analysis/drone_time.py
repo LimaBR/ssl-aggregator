@@ -245,3 +245,250 @@ def correct_session(engine, session, camera_id: int) -> tuple[pd.DataFrame, dict
         sel = m & (v["phone_session"] == ps).to_numpy()
         v.loc[sel, "t_capture_est"] = phone_to_pc(fit, v.loc[sel, "t_rx_ns"].astype(np.int64))
     return v.drop(columns=["inj"]), fits
+
+
+# --------------------------------------------------------------------------- #
+# Replay: 4K file time map (spec 10.3)
+# --------------------------------------------------------------------------- #
+# The aircraft splits one recording into files of about 3.76 GB (FAT32 limit) with
+# no frame lost between them, so a recording is one continuous file timeline.
+# That timeline does not run at the container rate: in E3 it ran 2717 ppm slow
+# against the PC clock, constant over 10 min (about 60.10 real fps for a 60000/1001
+# container). The map
+#     t_pc = t_start + s * F,   F = file time since the start of the recording,
+# takes t_start = record_started (phone clock -> PC clock) + V17 and the E3 scale s.
+# Both were measured with a blinking LED seen in the 4K files and the live video.
+# The media_file events are only a check: they arrive 3-131 ms after their file
+# ends, less for later files, which biases a rate fitted to them (by 250 ppm in E3).
+V17_S = 0.122                # first 4K frame - record_started, live-frame time base (E3)
+FILE_SCALE_E3 = 1 - 2717e-6  # real s per file s (E3)
+MEDIA_DELAY_OK_MS = (0.0, 300.0)  # expected media_file delay; outside = missing or wrong file
+INT32 = 2 ** 32
+
+
+def load_recordings(engine, capture_session) -> pd.DataFrame:
+    """Recording events of one drone capture_session, in arrival order."""
+    return pd.read_sql(
+        text("SELECT id, type AS event, phone_session, t_ph_ns, payload "
+             "FROM drone.event WHERE capture_session = :c AND type IN "
+             "('record_start_requested', 'record_started', 'media_file', 'record_stopped') "
+             "ORDER BY id"),
+        engine, params={"c": capture_session},
+    )
+
+
+def list_recording_sessions(engine) -> pd.DataFrame:
+    return pd.read_sql(
+        text("SELECT capture_session, phone_session, "
+             "count(*) FILTER (WHERE type = 'record_started') AS recordings, "
+             "count(*) FILTER (WHERE type = 'media_file') AS files, "
+             "min(rx_wall) AS first_event FROM drone.event "
+             "WHERE type IN ('record_started', 'media_file') "
+             "GROUP BY 1, 2 ORDER BY 1"),
+        engine,
+    )
+
+
+def resolve_drone_session(engine, needle: str):
+    s = list_recording_sessions(engine)
+    m = s[s["capture_session"].astype(str).str.contains(needle, regex=False)]["capture_session"].unique()
+    if len(m) != 1:
+        raise SystemExit(f"'{needle}' matches {len(m)} drone sessions with recordings:\n{s.to_string(index=False)}")
+    return m[0]
+
+
+def media_file_size(payload: dict) -> int:
+    """KeyNewlyGeneratedMediaFile.FileSize is a signed 32-bit int: wraps above 2 GB.
+    Files stay below 4 GiB (FAT32), so adding 2^32 to a negative value is exact."""
+    return int(payload["file"]["FileSize"]) % INT32
+
+
+def media_file_hhmmss(payload: dict) -> str:
+    """createTime of the file as HHmmss: the time in the DJI Fly transfer name
+    (dji_fly_<yyyyMMdd>_<HHmmss>_<index>_<epoch ms>_video.mp4)."""
+    c = payload["file"]["createTime"]
+    return f"{int(c['hour']):02d}{int(c['minute']):02d}{int(c['second']):02d}"
+
+
+def split_recordings(ev: pd.DataFrame) -> list[dict]:
+    """One dict per record_started: its events up to the next record_started."""
+    recs, cur = [], None
+    for r in ev.itertuples():
+        if r.event == "record_started":
+            cur = {"phone_session": r.phone_session, "started_ns": int(r.t_ph_ns),
+                   "requested_ns": None, "stopped_ns": None, "stop_requested": None, "media": []}
+            prev = ev[(ev["id"] < r.id) & (ev["event"] == "record_start_requested")]
+            if len(prev):
+                cur["requested_ns"] = int(prev["t_ph_ns"].iloc[-1])
+            recs.append(cur)
+        elif cur is None:
+            continue
+        elif r.event == "media_file":
+            cur["media"].append({"t_ph_ns": int(r.t_ph_ns), "size": media_file_size(r.payload),
+                                 "hhmmss": media_file_hhmmss(r.payload)})
+        elif r.event == "record_stopped" and cur["stopped_ns"] is None:
+            cur["stopped_ns"] = int(r.t_ph_ns)
+            cur["stop_requested"] = r.payload.get("requested")
+    return recs
+
+
+def probe_mp4(path) -> dict:
+    """Presentation times of every frame of an MP4 (from the packets; no decoding)."""
+    import json
+    import subprocess
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=codec_name,profile,width,height,r_frame_rate,time_base:packet=pts",
+         "-of", "json", str(path)], check=True, capture_output=True, text=True).stdout
+    j = json.loads(out)
+    st = j["streams"][0]
+    num, den = (int(x) for x in st["time_base"].split("/"))
+    pts = np.sort(np.array([int(p["pts"]) for p in j["packets"]], np.int64))
+    t = (pts - pts[0]) * num / den
+    fn, fd = (int(x) for x in st["r_frame_rate"].split("/"))
+    frame_dur = fd / fn
+    return {"codec": st["codec_name"], "profile": st.get("profile"), "w": st["width"],
+            "h": st["height"], "fps": fn / fd, "t": t, "n": len(t),
+            # duration = last frame start + one frame
+            "duration": float(t[-1] + frame_dur)}
+
+
+def match_mp4s(rec: dict, folder) -> list:
+    """Path of each media_file of the recording in folder (by exact size, then the
+    HHmmss in the name); None for a file not found."""
+    from pathlib import Path
+    files = list(Path(folder).glob("*.mp4")) + list(Path(folder).glob("*.MP4"))
+    by_size: dict[int, list] = {}
+    for f in files:
+        by_size.setdefault(f.stat().st_size, []).append(f)
+    out = []
+    for m in rec["media"]:
+        cands = by_size.get(m["size"], [])
+        if len(cands) > 1:
+            cands = [f for f in cands if f"_{m['hhmmss']}_" in f.name] or cands
+        out.append(cands[0] if cands else None)
+    return out
+
+
+def fit_file_clock(rec: dict, fit: dict, durations: list[float]) -> dict:
+    """t_pc = t_start + s * F for one recording (see the section comment).
+
+    t_start = record_started + V17_S; s = FILE_SCALE_E3. Returns the map with the
+    media_file delays it implies (a check that no file is missing) and, for
+    comparison, the scale a line through the media_file arrivals would give."""
+    t_start = float(phone_to_pc(fit, rec["started_ns"])) + V17_S
+    f_end = np.cumsum(durations)
+    t_mf = phone_to_pc(fit, np.array([m["t_ph_ns"] for m in rec["media"]], np.int64))
+    s = FILE_SCALE_E3
+    delay_ms = (t_mf - (t_start + s * f_end)) * 1e3
+    lo, hi = MEDIA_DELAY_OK_MS
+    media_ppm = (np.polyfit(f_end, t_mf, 1)[0] - 1) * 1e6 if len(f_end) >= 2 else None
+    return {"t_start": t_start, "scale": s, "ppm": (s - 1) * 1e6, "source": "E3 constant",
+            "f_end": f_end, "t_mf": t_mf, "delay_ms": delay_ms,
+            "delay_ok": bool(((delay_ms >= lo) & (delay_ms <= hi)).all()),
+            "media_fit_ppm": media_ppm}
+
+
+# --------------------------------------------------------------------------- #
+# Replay: LED check of the file time map against the live video
+# --------------------------------------------------------------------------- #
+LED_BRIGHT = 150         # a pixel is lit when its brightest channel exceeds this
+LED_WIN_S = 10.0         # correlation window (live time)
+LED_LAG_S = 0.5          # searched around the map's prediction
+LED_LAG_STEP_S = 0.002
+LED_MIN_CORR = 0.9
+
+
+def led_signal(path, crop: tuple[int, int, int, int], scale: float = 1.0, hwaccel: str | None = None) -> np.ndarray:
+    """Number of lit pixels in crop (x, y, w, h, in this file's pixels) for every
+    decoded frame, in decoding output order. scale shrinks the crop before counting."""
+    import subprocess
+    x, y, w, h = crop
+    ow, oh = max(1, round(w * scale)), max(1, round(h * scale))
+    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+    if hwaccel:
+        cmd += ["-hwaccel", hwaccel]
+    cmd += ["-i", str(path), "-vf", f"crop={w}:{h}:{x}:{y},scale={ow}:{oh}",
+            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    n = ow * oh * 3
+    vals = []
+    while True:
+        b = p.stdout.read(n)
+        if len(b) < n:
+            break
+        a = np.frombuffer(b, np.uint8).reshape(oh, ow, 3)
+        vals.append(int((a.max(axis=2) > LED_BRIGHT).sum()))
+    if p.wait() != 0:
+        raise RuntimeError(f"ffmpeg failed on {path}")
+    return np.asarray(vals, float)
+
+
+def mkv_frame_times(path) -> np.ndarray:
+    """Presentation time (s) of every frame of a live MKV, in decoding output order."""
+    import subprocess
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "frame=pts_time", "-of", "csv=p=0", str(path)],
+                         check=True, capture_output=True, text=True).stdout
+    return np.array([float(v) for v in out.split()], float)
+
+
+def load_live_stream_frames(engine, capture_session) -> pd.DataFrame:
+    return pd.read_sql(
+        text("SELECT ssrc, pts_ms, t_rx_ns, rx_wall FROM drone.live_frame "
+             "WHERE capture_session = :c ORDER BY ssrc, pts_ms"),
+        engine, params={"c": capture_session},
+    )
+
+
+def map_mkv_to_live(mkv_t: np.ndarray, pts_ms: np.ndarray, tol_ms: float = 5.0) -> np.ndarray:
+    """Index into pts_ms (sorted) of each MKV frame, -1 if none within tol_ms.
+
+    drone_logger's MKV keeps the RTP timestamps (pts_ms * 90) relative to its first
+    frame, give or take the jitter buffer's skew (a few ms): the constant offset is
+    the one that matches the most frames."""
+    q = mkv_t * 1000.0
+    head = q[: min(len(q), 2000)]
+    best = (0.0, -1)
+    for c in {float(p) - float(m) for p in pts_ms[:300] for m in q[:5]}:
+        j = np.clip(np.searchsorted(pts_ms, head + c), 1, len(pts_ms) - 1)
+        d = np.minimum(np.abs(pts_ms[j] - head - c), np.abs(pts_ms[j - 1] - head - c))
+        hits = int((d <= 2.0).sum())
+        if hits > best[1]:
+            best = (c, hits)
+    qq = q + best[0]
+    j = np.clip(np.searchsorted(pts_ms, qq), 1, len(pts_ms) - 1)
+    jj = np.where(np.abs(pts_ms[j] - qq) < np.abs(pts_ms[j - 1] - qq), j, j - 1)
+    return np.where(np.abs(pts_ms[jj] - qq) <= tol_ms, jj, -1)
+
+
+def led_offsets(t_live: np.ndarray, sig_live: np.ndarray, F: np.ndarray, sig_4k: np.ndarray,
+                fmap: dict) -> pd.DataFrame:
+    """Per window of live time, the lag d (s) that best aligns the 4K LED signal with
+    the live one: the LED says the 4K frame at file time F was captured at
+    t_start + s*F + d (live-frame time base). d = 0 means the map is exact."""
+    def z(v):
+        v = v - v.mean()
+        sd = v.std()
+        return v / sd if sd > 0 else v
+    t0, s = fmap["t_start"], fmap["scale"]
+    t_lo, t_hi = t0 + s * F[0] + LED_LAG_S, t0 + s * F[-1] - LED_LAG_S
+    rows = []
+    lags = np.arange(-LED_LAG_S, LED_LAG_S + 1e-9, LED_LAG_STEP_S)
+    for a in np.arange(t_lo, t_hi - LED_WIN_S / 2, LED_WIN_S / 2):
+        m = np.isfinite(t_live) & (t_live >= a) & (t_live < min(a + LED_WIN_S, t_hi))
+        if m.sum() < 50 or sig_live[m].std() == 0:
+            continue
+        y = z(sig_live[m])
+        best = None
+        for d in lags:
+            x = np.interp((t_live[m] - d - t0) / s, F, sig_4k)
+            if x.std() == 0:
+                continue
+            r = float(np.mean(z(x) * y))
+            if best is None or r > best[1]:
+                best = (d, r)
+        if best is not None:
+            tc = float(np.median(t_live[m]))
+            rows.append({"t_live": tc, "F": (tc - t0) / s, "d_ms": best[0] * 1e3, "corr": best[1]})
+    return pd.DataFrame(rows)
