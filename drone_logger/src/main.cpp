@@ -5,7 +5,8 @@
 //
 // UDP 5600: RTP/H.264 -> frame assembly (drone.live_frame) + GStreamer pipelines.
 // UDP 5601: JSON messages -> drone.phone_frame, telemetry, event, clock_beacon;
-//           live format checked against DRONE_EXPECT_* (drone.config_check).
+//           live format and camera settings checked against DRONE_EXPECT_*
+//           (drone.config_check).
 
 #include <gst/gst.h>
 #include <poll.h>
@@ -121,6 +122,16 @@ int main(int argc, char** argv) {
     checker.expect("h", common::env_str("DRONE_EXPECT_HEIGHT", ""));
     checker.expect("fps", common::env_str("DRONE_EXPECT_FPS", ""));
     checker.expect("mime", common::env_str("DRONE_EXPECT_MIME", ""));
+    // Camera settings from the app's camera_config_* / camera_mode_changed events (spec 8.5).
+    for (const auto& [field, key] : {std::pair{"preset", "DRONE_EXPECT_PRESET"}, {"band", "DRONE_EXPECT_BAND"},
+                                     {"camera_mode", "DRONE_EXPECT_CAMERA_MODE"},
+                                     {"resolution", "DRONE_EXPECT_RESOLUTION"},
+                                     {"frame_rate", "DRONE_EXPECT_FRAME_RATE"},
+                                     {"file_format", "DRONE_EXPECT_FILE_FORMAT"},
+                                     {"exposure_mode", "DRONE_EXPECT_EXPOSURE_MODE"},
+                                     {"wb_mode", "DRONE_EXPECT_WB_MODE"}, {"color", "DRONE_EXPECT_COLOR"},
+                                     {"subtitles", "DRONE_EXPECT_SUBTITLES"}})
+        checker.expect(field, common::env_str(key, ""), /*camera=*/true);
 
     // One capture_session per logger run (same convention as the other loggers).
     const common::RxTime start = common::now_rx();
@@ -131,9 +142,9 @@ int main(int argc, char** argv) {
     std::println("drone_logger: video {}:{}, messages {}:{} (capture_session={})", bind_addr, port, bind_addr,
                  msg_port, session_sql);
     std::println("drone_logger: output {}, jitter buffer {} ms, decoder {}, record={}, inject={} ({}), display={}, "
-                 "db={}, csv={}, config check={}",
+                 "db={}, csv={}, config check={} (camera {})",
                  dir.string(), pcfg.jitter_latency_ms, pcfg.decoder, pcfg.record, pcfg.inject, pcfg.v4l2_device,
-                 pcfg.show, use_db, csv, checker.enabled());
+                 pcfg.show, use_db, csv, checker.enabled(), checker.camera_enabled());
 
     std::atomic<bool> db_stop{false};
     int rc = 0;
@@ -250,6 +261,7 @@ int main(int argc, char** argv) {
                         const auto mkv = dir / std::format("video_live_{:02}.mkv", idx);
                         stream = std::make_unique<drone::StreamPipeline>(pcfg, mkv.string(), inject.get());
                         stream_ssrc = p->ssrc;
+                        checker.stream_started(clock::now());
                         std::println("drone_logger: stream {} started, ssrc {:08x}, decoder {}{}", idx, p->ssrc,
                                      stream->decoder(), pcfg.record ? ", recording " + mkv.string() : std::string{});
                     }
@@ -291,6 +303,13 @@ int main(int argc, char** argv) {
                         ++n_events;
                         if (e->type != "key_rates")
                             std::println("drone_logger: phone event {}", e->type);
+                        if (!e->camera.empty()) {
+                            for (const auto& [field, value] : e->camera)
+                                if (auto row = checker.report(field, value, rx.wall, rx.monotonic); row && db)
+                                    db->config_check.queue.push(*row);
+                            if (auto row = checker.camera_reported(clock::now(), rx.wall, rx.monotonic); row && db)
+                                db->config_check.queue.push(*row);
+                        }
                         if (db) db->event.queue.push(*e);
                     } else if (auto* f = std::get_if<drone::PhoneFrameRow>(&m)) {
                         ++n_phone_frames;
@@ -353,6 +372,9 @@ int main(int argc, char** argv) {
                 d_min_window.reset();
                 window_start = now;
             }
+            if (stream)
+                if (auto row = checker.camera_watch(now, rx.wall, rx.monotonic); row && db)
+                    db->config_check.queue.push(*row);
             if (now - last_report >= std::chrono::seconds(1)) {
                 const double dt = std::chrono::duration<double>(now - last_report).count();
                 const uint64_t pk = assembler.packets(), fr = assembler.frames();
@@ -365,13 +387,14 @@ int main(int argc, char** argv) {
                              "[drone] pkt/s={:.0f} Mb/s={:.2f} frames/s={:.1f} decoded/s={:.1f} injected/s={:.1f} "
                              "lost_pkts={} incomplete={} inject_dropped={} ssrc={:08x} segment={} stream={} | "
                              "msg/s={:.0f} beacons/s={:.1f} beacon_gaps={} telem/s={:.0f} events={} phone_frames={} "
-                             "bad_msgs={} clock_dmin_drift={} mismatches={} | db_backlog={}{}",
+                             "bad_msgs={} clock_dmin_drift={} mismatches={} cam_cfg_age={} | db_backlog={}{}",
                              (pk - last_packets) / dt, (bytes - last_bytes) * 8 / dt / 1e6, (fr - last_frames) / dt,
                              (dec - last_decoded) / dt, (inj - last_injected) / dt, assembler.lost_packets(),
                              assembler.incomplete_frames(), inject ? inject->dropped() : 0, assembler.ssrc(),
                              assembler.segment(), stream ? "on" : "idle", (n_msgs - last_msgs) / dt,
                              (n_beacons - last_beacons) / dt, beacon_gaps, (n_telemetry - last_telemetry) / dt,
                              n_events, n_phone_frames, n_bad, clock_drift, checker.mismatches(),
+                             checker.camera_age(now),
                              db ? db->backlog() : 0, not_rtp ? std::format(" not_rtp={}", not_rtp) : std::string{});
                 last_report = now;
                 last_packets = pk;

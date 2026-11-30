@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/sql_format.hpp"
@@ -114,6 +115,10 @@ struct EventRow {
     MsgRx rx;
     std::string type;
     std::string payload_json;
+    // Camera settings reported by camera_config_applied / camera_config_snapshot
+    // (`preset` + `config`) and camera_mode_changed (`to`), for the configuration
+    // check (spec 8.5). Not written to the database (the payload holds them).
+    std::vector<std::pair<std::string, std::string>> camera;
 };
 inline const char* kEventColumns =
     "rx_wall, rx_monotonic, capture_session, phone_session, seq, t_ph_ns, type, payload";

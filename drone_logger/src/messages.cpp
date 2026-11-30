@@ -20,6 +20,33 @@ std::optional<std::string> get_str(const json& j, const char* k) {
     return it->get<std::string>();
 }
 
+// A reported setting as text: strings as they are, booleans as true/false.
+std::optional<std::string> setting_text(const json& v) {
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+    if (v.is_number()) return v.dump();
+    return std::nullopt;
+}
+
+// Fields of the app's `config` object checked by drone_logger (docs/protocol.md).
+constexpr const char* kCameraFields[] = {"band",          "camera_mode", "resolution", "frame_rate", "file_format",
+                                         "exposure_mode", "wb_mode",     "color",      "subtitles"};
+
+std::vector<std::pair<std::string, std::string>> camera_settings(const std::string& event, const json& j) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (event == "camera_config_applied" || event == "camera_config_snapshot") {
+        if (auto p = get_str(j, "preset")) out.emplace_back("preset", *p);
+        auto c = j.find("config");
+        if (c != j.end() && c->is_object())
+            for (const char* f : kCameraFields)
+                if (auto v = c->find(f); v != c->end())
+                    if (auto t = setting_text(*v)) out.emplace_back(f, *t);
+    } else if (event == "camera_mode_changed") {
+        if (auto to = get_str(j, "to")) out.emplace_back("camera_mode", *to);
+    }
+    return out;
+}
+
 std::vector<int> get_int_array(const json& j) {
     std::vector<int> v;
     if (!j.is_array()) return v;
@@ -69,6 +96,7 @@ Message parse_message(const uint8_t* data, std::size_t len, WallClock::time_poin
         r.rx = rx;
         r.type = *type == "event" ? get_str(j, "event").value_or("event") : "key_rates";
         r.payload_json = j.dump();
+        if (*type == "event") r.camera = camera_settings(r.type, j);
         return r;
     }
     if (*type == "frame") {
